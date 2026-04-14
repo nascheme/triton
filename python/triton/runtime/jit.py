@@ -564,8 +564,13 @@ class JITCallable:
 
         Note that it is the callers responsibility to make sure any triton functions that call this function have the `.hash` value reset to None.
         """
-        self.hash = None
-        self._src = new_src
+        # Take _hash_lock so the src replacement and hash invalidation
+        # cannot overlap with an in-flight cache_key computation, which
+        # would otherwise clobber our hash=None write with a stale-src
+        # hash.
+        with self._hash_lock:
+            self.hash = None
+            self._src = new_src
 
     def _set_src(self):
         raise AttributeError("Cannot set attribute 'src' directly. "
