@@ -10,6 +10,7 @@ import os
 import socket
 import struct
 import tempfile
+import threading
 import time
 import uuid
 import weakref
@@ -303,6 +304,13 @@ def _connect(path: Path, timeout: float = 10) -> socket.socket:
 _RENDEZVOUS_CACHE: weakref.WeakValueDictionary[_RendezvousCacheKey,
                                                GSanSymmetricMemoryHandle] = weakref.WeakValueDictionary()
 _RUNTIME_BOOTSTRAP_CACHE: dict[_RuntimeBootstrapCacheKey, set[int]] = {}
+# Serializes the rendezvous check-then-act on `_RENDEZVOUS_CACHE` and the
+# read-decide-update on the shared `_RUNTIME_BOOTSTRAP_CACHE` peer set under
+# free-threaded CPython. The rendezvous protocol is a setup-time, blocking
+# I/O path so a single module-level lock is acceptable. Reentrant because
+# _rendezvous_uncached recursively calls rendezvous() to set up the barrier
+# handle while the lock is held.
+_RENDEZVOUS_LOCK = threading.RLock()
 
 
 def rendezvous(tensor: torch.Tensor, group, *, _create_barrier: bool = True) -> GSanSymmetricMemoryHandle:
@@ -326,15 +334,45 @@ def rendezvous(tensor: torch.Tensor, group, *, _create_barrier: bool = True) -> 
     base_ptr = storage.data_ptr()
     storage_key = int(getattr(storage, "_cdata", base_ptr))
     cache_key = (base_ptr, storage_key, id(process_group))
-    cached = _RENDEZVOUS_CACHE.get(cache_key)
-    if cached is not None and not cached._closed:
-        return cached
-    _RENDEZVOUS_CACHE.pop(cache_key, None)
 
+    with _RENDEZVOUS_LOCK:
+        cached = _RENDEZVOUS_CACHE.get(cache_key)
+        if cached is not None and not cached._closed:
+            return cached
+        _RENDEZVOUS_CACHE.pop(cache_key, None)
+        handle = _rendezvous_uncached(
+            tensor=tensor,
+            process_group=process_group,
+            rank=rank,
+            world_size=world_size,
+            device_index=device_index,
+            base_ptr=base_ptr,
+            cache_key=cache_key,
+            _create_barrier=_create_barrier,
+        )
+        _RENDEZVOUS_CACHE[cache_key] = handle
+        return handle
+
+
+def _rendezvous_uncached(
+    *,
+    tensor: torch.Tensor,
+    process_group,
+    rank: int,
+    world_size: int,
+    device_index: int,
+    base_ptr: int,
+    cache_key: _RendezvousCacheKey,
+    _create_barrier: bool,
+) -> GSanSymmetricMemoryHandle:
+    # Caller (`rendezvous`) must hold `_RENDEZVOUS_LOCK` and have already
+    # consulted `_RENDEZVOUS_CACHE`. This helper runs the full FD-exchange
+    # protocol and returns a fresh handle; the caller inserts it into the
+    # cache.
     buffer_size = tensor.untyped_storage().nbytes()
 
     if world_size == 1:
-        handle = GSanSymmetricMemoryHandle(
+        return GSanSymmetricMemoryHandle(
             group=process_group,
             rank=rank,
             world_size=world_size,
@@ -344,8 +382,6 @@ def rendezvous(tensor: torch.Tensor, group, *, _create_barrier: bool = True) -> 
             peer_offsets=(0, ),
             cache_key=cache_key,
         )
-        _RENDEZVOUS_CACHE[cache_key] = handle
-        return handle
 
     runtime_bootstrap_cache_key = (id(process_group), int(device_index))
     runtime_bootstrapped_peers = _RUNTIME_BOOTSTRAP_CACHE.setdefault(runtime_bootstrap_cache_key, set())
@@ -493,9 +529,11 @@ def rendezvous(tensor: torch.Tensor, group, *, _create_barrier: bool = True) -> 
         barrier_tensor = empty((world_size, ), dtype=torch.int32, device=tensor.device)
         barrier_tensor.zero_()
         torch.cuda.synchronize(device_index)
+        # Re-enters rendezvous() and therefore _RENDEZVOUS_LOCK (an RLock)
+        # while this thread already holds it.
         barrier_handle = rendezvous(barrier_tensor, process_group, _create_barrier=False)
 
-    handle = GSanSymmetricMemoryHandle(
+    return GSanSymmetricMemoryHandle(
         group=process_group,
         rank=rank,
         world_size=world_size,
@@ -507,5 +545,3 @@ def rendezvous(tensor: torch.Tensor, group, *, _create_barrier: bool = True) -> 
         barrier_handle=barrier_handle,
         cache_key=cache_key,
     )
-    _RENDEZVOUS_CACHE[cache_key] = handle
-    return handle
