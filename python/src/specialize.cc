@@ -1,9 +1,11 @@
 #include <Python.h>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <nanobind/nanobind.h>
 #include <string>
 #include <string_view>
@@ -36,7 +38,17 @@ static std::pair<py::object, py::object>
 specialize_arg(PyObject *backend, PyObject *arg, bool is_const,
                bool specialize_value, bool align);
 
-static bool init_called = false;
+// PyMutex is not part of the limited API, so stable-ABI builds fall back to
+// std::mutex with the thread state detached while blocked.
+#if PY_VERSION_HEX >= 0x030D0000 && !defined(Py_LIMITED_API)
+#define TRITON_INIT_USE_PYMUTEX 1
+#endif
+#ifdef TRITON_INIT_USE_PYMUTEX
+static PyMutex init_mutex = {};
+#else
+static std::mutex init_mutex;
+#endif
+static std::atomic<bool> init_success = false;
 
 static PyObject *constexpr_cls = nullptr;
 static PyObject *jit_callable_cls = nullptr;
@@ -177,11 +189,36 @@ bool init_globals() noexcept try {
   init_interned_strings();
   init_type_handler_cache();
 
-  init_called = true;
   return true;
 } catch (py::python_error &e) {
   e.restore();
   return false;
+}
+
+// Initialization imports Python modules, so waiters must detach their thread
+// state while blocked and a failed attempt must remain retryable.
+bool ensure_init() {
+  if (init_success.load(std::memory_order_acquire))
+    return true;
+#ifdef TRITON_INIT_USE_PYMUTEX
+  PyMutex_Lock(&init_mutex);
+#else
+  std::unique_lock<std::mutex> lock(init_mutex, std::defer_lock);
+  {
+    py::gil_scoped_release release;
+    lock.lock();
+  }
+#endif
+  bool initialized = init_success.load(std::memory_order_relaxed);
+  if (!initialized) {
+    initialized = init_globals();
+    if (initialized)
+      init_success.store(true, std::memory_order_release);
+  }
+#ifdef TRITON_INIT_USE_PYMUTEX
+  PyMutex_Unlock(&init_mutex);
+#endif
+  return initialized;
 }
 
 std::pair<py::object, py::object> specialize_tensordesc(PyObject *arg,
@@ -600,10 +637,8 @@ std::pair<py::object, py::object> specialize_arg(PyObject *backend,
 // main entry-point from Python implementing specialization logic natively
 PyObject *specialize_impl(PyObject *self, PyObject *const *args,
                           Py_ssize_t nargs) {
-  if (!init_called) {
-    if (!init_globals()) {
-      return nullptr;
-    }
+  if (!ensure_init()) {
+    return nullptr;
   }
 
   if (nargs != 5) {
