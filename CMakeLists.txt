@@ -330,11 +330,30 @@ if(TRITON_BUILD_PYTHON_MODULE)
   endif()
 
   find_package(nanobind CONFIG REQUIRED HINTS "${Python3_SITELIB}")
-  nanobind_build_library(nanobind-static)
-  if(TRITON_STABLE_ABI)
-    target_compile_definitions(nanobind-static PUBLIC Py_LIMITED_API=0x030C0000)
+  # Free-threaded CPython re-enables the process-wide GIL when it imports an
+  # extension module that does not declare free-threading support. Building
+  # nanobind with a "-ft" suffixed target defines NB_FREE_THREADED, which makes
+  # NB_MODULE declare Py_MOD_GIL_NOT_USED for libtriton and the other nanobind
+  # modules linked against it.
+  execute_process(
+    COMMAND "${Python3_EXECUTABLE}" -c
+            "import sysconfig; print(int(bool(sysconfig.get_config_var('Py_GIL_DISABLED'))))"
+    OUTPUT_VARIABLE TRITON_PY_GIL_DISABLED
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(TRITON_PY_GIL_DISABLED STREQUAL "1")
+    if(TRITON_STABLE_ABI)
+      message(FATAL_ERROR "TRITON_STABLE_ABI is not supported on free-threaded Python")
+    endif()
+    nanobind_build_library(nanobind-static-ft)
+    add_library(nanobind-static ALIAS nanobind-static-ft)
+    target_link_libraries(nanobind-static-ft PRIVATE Python3::Module)
+  else()
+    nanobind_build_library(nanobind-static)
+    if(TRITON_STABLE_ABI)
+      target_compile_definitions(nanobind-static PUBLIC Py_LIMITED_API=0x030C0000)
+    endif()
+    target_link_libraries(nanobind-static PRIVATE Python3::Module)
   endif()
-  target_link_libraries(nanobind-static PRIVATE Python3::Module)
 
   foreach(CODEGEN_BACKEND ${TRITON_CODEGEN_BACKENDS})
     add_subdirectory(third_party/${CODEGEN_BACKEND})

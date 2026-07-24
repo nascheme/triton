@@ -48,8 +48,21 @@ if(NOT TARGET nanobind-static)
   endif()
 
   find_package(nanobind CONFIG REQUIRED HINTS "${Python3_SITELIB}")
-  nanobind_build_library(nanobind-static)
-  target_link_libraries(nanobind-static PRIVATE Python3::Module)
+  # Match the top-level CMakeLists.txt: build the free-threaded nanobind
+  # variant so the module declares Py_MOD_GIL_NOT_USED on free-threaded Python.
+  execute_process(
+    COMMAND "${Python3_EXECUTABLE}" -c
+            "import sysconfig; print(int(bool(sysconfig.get_config_var('Py_GIL_DISABLED'))))"
+    OUTPUT_VARIABLE PROTON_PY_GIL_DISABLED
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(PROTON_PY_GIL_DISABLED STREQUAL "1")
+    nanobind_build_library(nanobind-static-ft)
+    add_library(nanobind-static ALIAS nanobind-static-ft)
+    target_link_libraries(nanobind-static-ft PRIVATE Python3::Module)
+  else()
+    nanobind_build_library(nanobind-static)
+    target_link_libraries(nanobind-static PRIVATE Python3::Module)
+  endif()
 endif()
 
 # ============ Define a GLOBAL property to store object-libraries ============

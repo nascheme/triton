@@ -52,6 +52,9 @@ void init_linear_layout(nanobind::module_ &m);
 void init_native_specialize(nanobind::module_ &m);
 FOR_EACH_P(DECLARE_BACKEND, TRITON_BACKENDS_TUPLE)
 
+// Free-threading support (Py_MOD_GIL_NOT_USED) is declared by NB_MODULE
+// itself when nanobind is built free-threaded; see the nanobind-static-ft
+// selection in the top-level CMakeLists.txt.
 NB_MODULE(libtriton, m) {
   m.doc() = "Python bindings to the C++ Triton API";
   init_triton_stacktrace_hook(m);
