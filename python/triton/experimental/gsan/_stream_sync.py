@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import threading
 from dataclasses import dataclass
 
 import triton
@@ -39,22 +40,36 @@ def _runtime_state_layout(runtime_state_device: int, access_device: int) -> _Run
     )
 
 
-@functools.lru_cache()
+_LAUNCH_STREAM_LOCK = threading.Lock()
+_LAUNCH_STREAM_STATES: dict[tuple[int, int], _LaunchStreamState] = {}
+
+
 def _launch_stream_state(device: int, stream: int) -> _LaunchStreamState:
+    with _LAUNCH_STREAM_LOCK:
+        return _launch_stream_state_locked(device, stream)
+
+
+def _launch_stream_state_locked(device: int, stream: int) -> _LaunchStreamState:
+    state = _LAUNCH_STREAM_STATES.get((device, stream))
+    if state is not None:
+        return state
     import torch
 
     layout = _runtime_state_layout(get_device_rank(device), device)
     cuda_stream = torch.cuda.ExternalStream(stream, device=device) if stream else torch.cuda.default_stream(device)
     with torch.cuda.device(device), torch.cuda.stream(cuda_stream):
         clocks = torch.zeros((3, layout.num_threads), dtype=torch.int32, device=device)
-    return _LaunchStreamState(clocks=clocks)
+    state = _LaunchStreamState(clocks=clocks)
+    _LAUNCH_STREAM_STATES[device, stream] = state
+    return state
 
 
 def get_launch_stream_clock(device: int, stream: int):
     """Return a stream's triple-buffered clocks and monotonically increasing launch ID."""
-    state = _launch_stream_state(device, stream)
-    kernel_id = state.next_kernel_id
-    state.next_kernel_id += 1
+    with _LAUNCH_STREAM_LOCK:
+        state = _launch_stream_state_locked(device, stream)
+        kernel_id = state.next_kernel_id
+        state.next_kernel_id += 1
     return state.clocks, kernel_id
 
 
