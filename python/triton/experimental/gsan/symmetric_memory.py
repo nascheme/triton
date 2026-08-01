@@ -262,14 +262,17 @@ class GSanSymmetricMemoryHandle:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
-        for rank, ptr in enumerate(self._peer_ptrs):
-            if rank != self._rank:
-                free_allocation(ptr, self._device_index)
-        if self._barrier_handle is not None:
-            self._barrier_handle.close()
-        if self._cache_key is not None:
-            _RENDEZVOUS_CACHE.pop(self._cache_key)
+        with _RENDEZVOUS_LOCK:
+            if self._closed:
+                return
+            self._closed = True
+            for rank, ptr in enumerate(self._peer_ptrs):
+                if rank != self._rank:
+                    free_allocation(ptr, self._device_index)
+            if self._barrier_handle is not None:
+                self._barrier_handle.close()
+            if self._cache_key is not None and _RENDEZVOUS_CACHE.get(self._cache_key) is self:
+                _RENDEZVOUS_CACHE.pop(self._cache_key, None)
 
     def __del__(self) -> None:
         try:
