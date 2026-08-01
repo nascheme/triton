@@ -1,6 +1,7 @@
 #include "ir.h"
 
 #include <cstring>
+#include <mutex>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/function.h>
 #include <nanobind/stl/map.h>
@@ -338,6 +339,7 @@ void init_triton_ir(py::module_ &m) {
       .def(py::init<llvm::SourceMgr &, MLIRContext *>());
 
   static std::vector<mlir::triton::plugin::TritonPlugin> plugins;
+  static std::mutex pluginsMutex;
   m.def(
       "extend_dialects_with",
       [](const std::string &libPath) {
@@ -350,6 +352,7 @@ void init_triton_ir(py::module_ &m) {
         auto plugin = std::move(*pluginOrErr);
 
         // Store the plugin for later (i.e., `load_dialects`)
+        std::lock_guard<std::mutex> lock(pluginsMutex);
         plugins.push_back(std::move(plugin));
       },
       "Given a path to a Triton extension, register any dialects to be loaded "
@@ -358,8 +361,16 @@ void init_triton_ir(py::module_ &m) {
   m.def("load_dialects", [](MLIRContext &context) {
     DialectRegistry registry;
 
-    // Register plugin dialects.
-    for (const auto &plugin : plugins) {
+    // Register plugin dialects. Snapshot the vector and run the plugin
+    // callbacks outside the mutex: a callback may re-enter Python and park
+    // for a stop-the-world pause, which deadlocks against any attached
+    // thread blocked on the mutex.
+    std::vector<mlir::triton::plugin::TritonPlugin> pluginsSnapshot;
+    {
+      std::lock_guard<std::mutex> lock(pluginsMutex);
+      pluginsSnapshot = plugins;
+    }
+    for (const auto &plugin : pluginsSnapshot) {
       plugin.registerDialects(registry);
     }
 
